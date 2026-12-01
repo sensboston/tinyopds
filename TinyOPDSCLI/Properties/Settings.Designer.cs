@@ -335,5 +335,17 @@ namespace TinyOPDS.Properties {
                 this["MaxUploadSizeMB"] = value;
             }
         }
+
+        [global::System.Configuration.UserScopedSettingAttribute()]
+        [global::System.Diagnostics.DebuggerNonUserCodeAttribute()]
+        [global::System.Configuration.DefaultSettingValueAttribute("False")]
+        public bool OriginalFileNames {
+            get {
+                return ((bool)(this["OriginalFileNames"]));
+            }
+            set {
+                this["OriginalFileNames"] = value;
+            }
+        }
     }
 }

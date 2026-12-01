@@ -1,9 +1,13 @@
-# TinyOPDS 3.23
+# TinyOPDS 3.24
 Lightweight and powerful OPDS server for home libraries
 
 ![](https://github.com/sensboston/tinyopds/blob/master/wiki/ss1.png?raw=true)
 
 TinyOPDS is a simple and lightweight OPDS server written in C#. Works on Windows, Linux and macOS via .NET or Mono.
+
+## What's new in 3.24
+
+- **File names of downloaded books**: books can be downloaded with the names of their files in the library (`The Hobbit - J.R.R. Tolkien.epub`) instead of the author and title in Latin letters (`Tolkien_J.R.R._The_Hobbit.epub`). Off by default: set `OriginalFileNames` in the config file, or `TINYOPDS_ORIGINALFILENAMES=true` in Docker. Useful when a reader matches books by file name, e.g. KOReader progress sync
 
 ## What's new in 3.23
 
@@ -112,10 +116,14 @@ If TinyOPDS helped organize your library, you can support development - donation
 
 ---
 
-## TinyOPDS 3.23
+## TinyOPDS 3.24
 Легкий та потужний OPDS сервер для домашніх бібліотек
 
 TinyOPDS - це простий та легкий OPDS сервер, написаний на C#. Працює на Windows, Linux та macOS через .NET або Mono.
+
+## Що нового у 3.24
+
+- **Імена файлів скачаних книг**: книги можна скачувати з іменами їхніх файлів у бібліотеці (`Шевченко - Кобзар.epub`) замість автора і назви латиницею (`Shevchenko_Taras_Kobzar.epub`). Типово вимкнено: параметр `OriginalFileNames` у файлі налаштувань або `TINYOPDS_ORIGINALFILENAMES=true` у Docker. Корисно, якщо читалка зіставляє книги за іменем файлу, наприклад синхронізація прогресу KOReader
 
 ## Що нового у 3.23
 
@@ -224,10 +232,14 @@ services:
 
 ---
 
-## TinyOPDS 3.23
+## TinyOPDS 3.24
 Легкий, но мощный OPDS сервер для домашних библиотек
 
 TinyOPDS - это простой OPDS сервер, написанный на C#. Работает на Windows, Linux и macOS через .NET или Mono.
+
+## Что нового в 3.24
+
+- **Имена файлов скачанных книг**: книги можно скачивать с именами их файлов в библиотеке (`Пушкин - Капитанская дочка.epub`) вместо автора и названия латиницей (`Pushkin_Aleksandr_Sergeevich_Kapitanskaya_dochka.epub`). По умолчанию выключено: параметр `OriginalFileNames` в файле настроек или `TINYOPDS_ORIGINALFILENAMES=true` в Docker. Полезно, если читалка сопоставляет книги по имени файла, например синхронизация прогресса KOReader
 
 ## Что нового в 3.23
 

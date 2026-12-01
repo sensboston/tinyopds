@@ -183,6 +183,45 @@ namespace TinyOPDS.Server
         }
 
         /// <summary>
+        /// Name of the book file in the library with the given extension, when the OriginalFileNames setting is on
+        /// and the book is a separate file; books inside archives have entry names like 110535.fb2, so null for them
+        /// </summary>
+        private static string GetOriginalFileName(Book book, string extension)
+        {
+            if (!Properties.Settings.Default.OriginalFileNames || string.IsNullOrEmpty(book.FileName) || book.FileName.Contains('@'))
+                return null;
+
+            string name = Path.GetFileNameWithoutExtension(book.FileName).Trim();
+            return name.Length == 0 ? null : name + extension;
+        }
+
+        /// <summary>
+        /// Name of the file inside the FB2 zip: the original one if it is used, otherwise ASCII-only
+        /// </summary>
+        private static string CreateEntryFileName(Book book, string extension)
+        {
+            return GetOriginalFileName(book, extension) ?? CreateSafeDownloadFileName(book, extension);
+        }
+
+        /// <summary>
+        /// Value of the Content-Disposition header. The original file name goes to filename= as is when it is
+        /// plain ASCII; otherwise filename= gets the ASCII-only name and filename* (RFC 5987) the original one
+        /// </summary>
+        private static string CreateContentDisposition(Book book, string extension)
+        {
+            string safeName = CreateSafeDownloadFileName(book, extension);
+            string originalName = GetOriginalFileName(book, extension);
+
+            if (originalName == null)
+                return string.Format("attachment; filename=\"{0}\"", safeName);
+
+            if (originalName.All(c => c >= 0x20 && c < 0x7F && c != '"' && c != '\\'))
+                return string.Format("attachment; filename=\"{0}\"", originalName);
+
+            return string.Format("attachment; filename=\"{0}\"; filename*=UTF-8''{1}", safeName, Uri.EscapeDataString(originalName));
+        }
+
+        /// <summary>
         /// Handles FB2 book download (creates ZIP with FB2 inside)
         /// </summary>
         private void HandleFB2Download(HttpProcessor processor, Book book)
@@ -202,7 +241,7 @@ namespace TinyOPDS.Server
                 {
                     using (var zipArchive = new System.IO.Compression.ZipArchive(outputStream, System.IO.Compression.ZipArchiveMode.Create, true))
                     {
-                        string fileName = CreateSafeDownloadFileName(book, ".fb2");
+                        string fileName = CreateEntryFileName(book, ".fb2");
 
                         var zipEntry = zipArchive.CreateEntry(fileName);
                         using (var entryStream = zipEntry.Open())
@@ -214,11 +253,11 @@ namespace TinyOPDS.Server
 
                     outputStream.Position = 0;
 
-                    string downloadFileName = CreateSafeDownloadFileName(book, ".fb2.zip");
+                    string contentDisposition = CreateContentDisposition(book, ".fb2.zip");
 
                     processor.OutputStream.WriteLine("HTTP/1.0 200 OK");
                     processor.OutputStream.WriteLine("Content-Type: application/fb2+zip");
-                    processor.OutputStream.WriteLine("Content-Disposition: attachment; filename=\"{0}\"", downloadFileName);
+                    processor.OutputStream.WriteLine("Content-Disposition: {0}", contentDisposition);
                     processor.OutputStream.WriteLine("Content-Length: {0}", outputStream.Length);
                     processor.OutputStream.WriteLine("Connection: close");
                     processor.OutputStream.WriteLine();
@@ -261,11 +300,11 @@ namespace TinyOPDS.Server
                     Log.WriteLine(LogLevel.Info, "Book is already in EPUB format: {0}", book.FileName);
                 }
 
-                string downloadFileName = CreateSafeDownloadFileName(book, ".epub");
+                string contentDisposition = CreateContentDisposition(book, ".epub");
 
                 processor.OutputStream.WriteLine("HTTP/1.0 200 OK");
                 processor.OutputStream.WriteLine("Content-Type: application/epub+zip");
-                processor.OutputStream.WriteLine("Content-Disposition: attachment; filename=\"{0}\"", downloadFileName);
+                processor.OutputStream.WriteLine("Content-Disposition: {0}", contentDisposition);
                 processor.OutputStream.WriteLine("Content-Length: {0}", memStream.Length);
                 processor.OutputStream.WriteLine("Connection: close");
                 processor.OutputStream.WriteLine();
@@ -274,7 +313,7 @@ namespace TinyOPDS.Server
                 memStream.CopyTo(processor.OutputStream.BaseStream);
                 processor.OutputStream.BaseStream.Flush();
 
-                Log.WriteLine(LogLevel.Info, "Successfully sent EPUB file: {0}", downloadFileName);
+                Log.WriteLine(LogLevel.Info, "Successfully sent EPUB file: {0}", book.FileName);
             }
         }
 
@@ -489,11 +528,11 @@ namespace TinyOPDS.Server
                         // Send MOBI file
                         mobiStream.Position = 0;
 
-                        string fileName = CreateSafeDownloadFileName(book, ".mobi");
+                        string contentDisposition = CreateContentDisposition(book, ".mobi");
 
                         processor.OutputStream.WriteLine("HTTP/1.0 200 OK");
                         processor.OutputStream.WriteLine("Content-Type: application/x-mobipocket-ebook");
-                        processor.OutputStream.WriteLine("Content-Disposition: attachment; filename=\"{0}\"", fileName);
+                        processor.OutputStream.WriteLine("Content-Disposition: {0}", contentDisposition);
                         processor.OutputStream.WriteLine("Content-Length: {0}", mobiStream.Length);
                         processor.OutputStream.WriteLine("Connection: close");
                         processor.OutputStream.WriteLine();

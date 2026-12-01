@@ -97,6 +97,12 @@ without `:ro`: uploaded books are saved to its `Uploads` subfolder. Anyone who o
 so use password protection if the server is reachable from the internet.
 [Details](https://github.com/sensboston/tinyopds/wiki/Uploads_en).
 
+### File names of downloaded books
+
+A downloaded book is named after its author and title in Latin letters (`Tolkien_J.R.R._The_Hobbit.epub`). Set
+`TINYOPDS_ORIGINALFILENAMES=true` to keep the names of the files in the library (`The Hobbit - J.R.R. Tolkien.epub`),
+e.g. for KOReader progress sync by file name; books inside archives keep the author and title name.
+
 ## Notes
 
 - **First scan.** A large library (hundreds of thousands of books) takes hours on a NAS; the server works while scanning,

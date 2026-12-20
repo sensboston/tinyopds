@@ -21,12 +21,15 @@ namespace TinyOPDS.Data
     {
         private static readonly object lockObject = new object();
 
-        // RAM cache for covers (when CacheImagesInMemory = true)
+        // RAM cache for covers (when CacheImagesInMemory = true) - LRU
         private static readonly Dictionary<string, CoverImageData> ramCoversCache = new Dictionary<string, CoverImageData>();
-        private static readonly Queue<string> coversAccessOrder = new Queue<string>(); // FIFO for covers
+        private static readonly LinkedList<string> coversLruOrder = new LinkedList<string>();
 
-        // RAM cache for thumbnails (always enabled)
-        private static readonly Dictionary<string, byte[]> thumbnailsCache = new Dictionary<string, byte[]>();
+        // RAM cache for thumbnails - bounded LRU (64 MB max)
+        private const long MaxThumbnailsRamBytes = 64L * 1024L * 1024L;
+        private static readonly Dictionary<string, ThumbCacheEntry> thumbnailsCache = new Dictionary<string, ThumbCacheEntry>();
+        private static readonly LinkedList<string> thumbsLruOrder = new LinkedList<string>();
+        private static long currentThumbsRamBytes = 0;
 
         // Disk cache paths
         private static readonly string cacheBasePath;
@@ -45,12 +48,17 @@ namespace TinyOPDS.Data
             EnsureCacheDirectories();
         }
 
-        private struct CoverImageData
+        private class CoverImageData
         {
             public byte[] ImageData;
-            public int Width;
-            public int Height;
             public long SizeBytes;
+            public LinkedListNode<string> LruNode;
+        }
+
+        private class ThumbCacheEntry
+        {
+            public byte[] ImageData;
+            public LinkedListNode<string> LruNode;
         }
 
         private static void EnsureCacheDirectories()
@@ -96,16 +104,47 @@ namespace TinyOPDS.Data
             }
         }
 
+        private static byte[] ReadStreamBytes(Stream stream)
+        {
+            stream.Position = 0;
+            if (stream is MemoryStream ms)
+                return ms.ToArray();
+
+            using (var copy = new MemoryStream())
+            {
+                stream.CopyTo(copy);
+                return copy.ToArray();
+            }
+        }
+
         private static void CacheThumbnailInRam(CoverImage image)
         {
             try
             {
                 if (image.ThumbnailImageStream != null && !thumbnailsCache.ContainsKey(image.ID))
                 {
-                    image.ThumbnailImageStream.Position = 0;
-                    byte[] thumbnailData = new byte[image.ThumbnailImageStream.Length];
-                    image.ThumbnailImageStream.Read(thumbnailData, 0, thumbnailData.Length);
-                    thumbnailsCache[image.ID] = thumbnailData;
+                    byte[] thumbnailData = ReadStreamBytes(image.ThumbnailImageStream);
+                    long neededSpace = thumbnailData.Length;
+
+                    while (currentThumbsRamBytes + neededSpace > MaxThumbnailsRamBytes && thumbsLruOrder.Count > 0)
+                    {
+                        var lastNode = thumbsLruOrder.Last;
+                        string oldestId = lastNode.Value;
+                        thumbsLruOrder.RemoveLast();
+                        if (thumbnailsCache.TryGetValue(oldestId, out var oldThumb))
+                        {
+                            currentThumbsRamBytes -= oldThumb.ImageData.Length;
+                            thumbnailsCache.Remove(oldestId);
+                        }
+                    }
+
+                    var node = thumbsLruOrder.AddFirst(image.ID);
+                    thumbnailsCache[image.ID] = new ThumbCacheEntry
+                    {
+                        ImageData = thumbnailData,
+                        LruNode = node
+                    };
+                    currentThumbsRamBytes += neededSpace;
                 }
             }
             catch (Exception ex)
@@ -120,26 +159,15 @@ namespace TinyOPDS.Data
             {
                 if (image.CoverImageStream != null && !ramCoversCache.ContainsKey(image.ID))
                 {
-                    image.CoverImageStream.Position = 0;
-                    byte[] coverData = new byte[image.CoverImageStream.Length];
-                    image.CoverImageStream.Read(coverData, 0, coverData.Length);
-
-                    var coverImageData = new CoverImageData
-                    {
-                        ImageData = coverData,
-                        Width = 0,
-                        Height = 0,
-                        SizeBytes = coverData.Length
-                    };
-
-                    // Check RAM limit
+                    byte[] coverData = ReadStreamBytes(image.CoverImageStream);
+                    long neededSpace = coverData.Length;
                     long maxBytes = Properties.Settings.Default.MaxRAMImageCacheSizeMB * 1024L * 1024L;
-                    long neededSpace = coverImageData.SizeBytes;
 
-                    // Remove oldest covers if needed (FIFO)
-                    while (currentRamUsageBytes + neededSpace > maxBytes && coversAccessOrder.Count > 0)
+                    while (currentRamUsageBytes + neededSpace > maxBytes && coversLruOrder.Count > 0)
                     {
-                        string oldestId = coversAccessOrder.Dequeue();
+                        var lastNode = coversLruOrder.Last;
+                        string oldestId = lastNode.Value;
+                        coversLruOrder.RemoveLast();
                         if (ramCoversCache.TryGetValue(oldestId, out var oldCover))
                         {
                             currentRamUsageBytes -= oldCover.SizeBytes;
@@ -147,10 +175,14 @@ namespace TinyOPDS.Data
                         }
                     }
 
-                    // Add new cover
-                    ramCoversCache[image.ID] = coverImageData;
-                    coversAccessOrder.Enqueue(image.ID);
-                    currentRamUsageBytes += coverImageData.SizeBytes;
+                    var node = coversLruOrder.AddFirst(image.ID);
+                    ramCoversCache[image.ID] = new CoverImageData
+                    {
+                        ImageData = coverData,
+                        SizeBytes = neededSpace,
+                        LruNode = node
+                    };
+                    currentRamUsageBytes += neededSpace;
                 }
             }
             catch (Exception ex)
@@ -224,8 +256,13 @@ namespace TinyOPDS.Data
                     byte[] coverData = null;
                     byte[] thumbnailData = null;
 
-                    // Get thumbnail data (always from RAM)
-                    thumbnailsCache.TryGetValue(id, out thumbnailData);
+                    // Get thumbnail data (LRU hit)
+                    if (thumbnailsCache.TryGetValue(id, out var thumbEntry))
+                    {
+                        thumbnailData = thumbEntry.ImageData;
+                        thumbsLruOrder.Remove(thumbEntry.LruNode);
+                        thumbsLruOrder.AddFirst(thumbEntry.LruNode);
+                    }
 
                     // Get cover data based on cache mode
                     if (Properties.Settings.Default.CacheImagesInMemory)
@@ -233,6 +270,8 @@ namespace TinyOPDS.Data
                         if (ramCoversCache.TryGetValue(id, out var coverImageData))
                         {
                             coverData = coverImageData.ImageData;
+                            coversLruOrder.Remove(coverImageData.LruNode);
+                            coversLruOrder.AddFirst(coverImageData.LruNode);
                         }
                     }
                     else
@@ -277,10 +316,16 @@ namespace TinyOPDS.Data
 
             lock (lockObject)
             {
-                thumbnailsCache.Remove(id);
+                if (thumbnailsCache.TryGetValue(id, out var thumb))
+                {
+                    currentThumbsRamBytes -= thumb.ImageData.Length;
+                    thumbsLruOrder.Remove(thumb.LruNode);
+                    thumbnailsCache.Remove(id);
+                }
                 if (ramCoversCache.TryGetValue(id, out var cover))
                 {
                     currentRamUsageBytes -= cover.SizeBytes;
+                    coversLruOrder.Remove(cover.LruNode);
                     ramCoversCache.Remove(id);
                 }
 
@@ -304,8 +349,10 @@ namespace TinyOPDS.Data
             {
                 ramCoversCache.Clear();
                 thumbnailsCache.Clear();
-                coversAccessOrder.Clear();
+                coversLruOrder.Clear();
+                thumbsLruOrder.Clear();
                 currentRamUsageBytes = 0;
+                currentThumbsRamBytes = 0;
 
                 try
                 {

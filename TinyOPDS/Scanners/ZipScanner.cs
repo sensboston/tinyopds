@@ -73,17 +73,17 @@ namespace TinyOPDS.Scanner
                             try
                             {
                                 Book book = null;
-                                string ext = Path.GetExtension(entry.FullName).ToLower();
+                                string ext = Path.GetExtension(entry.FullName);
 
                                 if (Library.Contains(ZipFileName.Substring(Library.LibraryPath.Length + 1) + "@" + entryFileName))
                                 {
                                     SkippedFiles++;
                                     OnFileSkipped?.Invoke(this, new FileSkippedEventArgs(SkippedFiles));
                                 }
-                                else if (ext.Contains(".epub"))
+                                else if (ext.Equals(".epub", StringComparison.OrdinalIgnoreCase))
                                 {
                                     using (var entryStream = entryReader.Open(entry, entryIndex))
-                                    using (var memStream = new MemoryStream())
+                                    using (var memStream = new MemoryStream((int)Math.Min(entry.Length, int.MaxValue)))
                                     {
                                         entryStream.CopyTo(memStream);
                                         memStream.Position = 0;
@@ -96,14 +96,12 @@ namespace TinyOPDS.Scanner
                                         }
                                     }
                                 }
-                                else if (ext.Contains(".fb2"))
+                                else if (ext.Equals(".fb2", StringComparison.OrdinalIgnoreCase))
                                 {
+                                    // Stream directly without copying the entire FB2 file into a MemoryStream
                                     using (var entryStream = entryReader.Open(entry, entryIndex))
-                                    using (var memStream = new MemoryStream())
                                     {
-                                        entryStream.CopyTo(memStream);
-                                        memStream.Position = 0;
-                                        book = new FB2Parser().Parse(memStream, ZipFileName + "@" + entryFileName);
+                                        book = new FB2Parser().Parse(entryStream, ZipFileName + "@" + entryFileName);
 
                                         // Ensure correct DocumentSize for archive entries
                                         if (book != null)

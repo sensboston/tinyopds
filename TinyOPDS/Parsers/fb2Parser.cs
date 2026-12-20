@@ -26,6 +26,8 @@ namespace TinyOPDS.Parsers
     public class FB2Parser : BookParser
     {
         private readonly XNamespace fb2Ns = "http://www.gribuser.ru/xml/fictionbook/2.0";
+        private static readonly Regex NumericEntityRegex = new Regex(@"&#(\d+);", RegexOptions.Compiled);
+        private static readonly Regex UnescapedAmpRegex = new Regex(@"&(?!(amp|lt|gt|quot|apos);)", RegexOptions.Compiled);
 
         public override Book Parse(Stream stream, string fileName)
         {
@@ -121,49 +123,40 @@ namespace TinyOPDS.Parsers
         {
             try
             {
-                const int chunkSize = 1024 * 8;
+                const int chunkSize = 8192;
+                const string closingTag = "</description>";
                 var buffer = new byte[chunkSize];
-                var sb = new StringBuilder();
+                var sb = new StringBuilder(chunkSize);
                 bool foundDescription = false;
 
-                // Reset stream position
                 if (stream.CanSeek)
                 {
                     stream.Position = 0;
                 }
 
-                // Detect encoding from first few bytes
-                Encoding encoding = Encoding.UTF8;
-                byte[] encodingBuffer = new byte[1024];
-                int encBytes = stream.Read(encodingBuffer, 0, Math.Min(1024, (int)stream.Length));
-                if (encBytes > 0)
+                // Read first chunk to detect encoding without requiring stream.CanSeek / stream.Length
+                int firstBytes = stream.Read(buffer, 0, Math.Min(1024, chunkSize));
+                if (firstBytes == 0)
                 {
-                    string encodingTest = Encoding.UTF8.GetString(encodingBuffer, 0, encBytes);
-                    encoding = DetectEncoding(encodingTest);
+                    Log.WriteLine(LogLevel.Warning, "Empty stream in file: {0}", fileName);
+                    return null;
                 }
 
-                // Reset to beginning
-                stream.Position = 0;
+                Encoding encoding = DetectEncoding(Encoding.UTF8.GetString(buffer, 0, firstBytes));
+                sb.Append(encoding.GetString(buffer, 0, firstBytes));
 
-                string content = string.Empty;
+                string content = null;
+                int searchStart = 0;
 
-                // Read chunks with correct encoding
                 while (true)
                 {
-                    int bytesRead = stream.Read(buffer, 0, chunkSize);
-                    if (bytesRead == 0) break;
-
-                    string chunk = encoding.GetString(buffer, 0, bytesRead);
-                    sb.Append(chunk);
-
-                    // Check if we have complete description
-                    content = sb.ToString();
-                    int descEnd = content.IndexOf("</description>", StringComparison.OrdinalIgnoreCase);
-                    if (descEnd >= 0)
+                    string current = sb.ToString(searchStart, sb.Length - searchStart);
+                    int relIdx = current.IndexOf(closingTag, StringComparison.OrdinalIgnoreCase);
+                    if (relIdx >= 0)
                     {
                         foundDescription = true;
-                        // Extract only up to </description>
-                        content = content.Substring(0, descEnd + 14);
+                        int descEnd = searchStart + relIdx + closingTag.Length;
+                        content = sb.ToString(0, descEnd);
                         break;
                     }
 
@@ -173,6 +166,13 @@ namespace TinyOPDS.Parsers
                         Log.WriteLine(LogLevel.Warning, "Description block too large in file: {0}", fileName);
                         break;
                     }
+
+                    searchStart = Math.Max(0, sb.Length - closingTag.Length);
+
+                    int bytesRead = stream.Read(buffer, 0, chunkSize);
+                    if (bytesRead == 0) break;
+
+                    sb.Append(encoding.GetString(buffer, 0, bytesRead));
                 }
 
                 if (!foundDescription)
@@ -201,18 +201,25 @@ namespace TinyOPDS.Parsers
                 xmlText = xmlText.Substring(1);
             }
 
-            // First decode HTML entities (like &#1041; -> Б)
+            // First decode numeric HTML entities (excluding XML-reserved '<', '>', '&')
             if (xmlText.Contains("&#"))
             {
-                xmlText = Regex.Replace(xmlText, @"&#(\d+);",
-                    match => ((char)int.Parse(match.Groups[1].Value)).ToString());
+                xmlText = NumericEntityRegex.Replace(xmlText, match =>
+                {
+                    if (int.TryParse(match.Groups[1].Value, out int code) &&
+                        code != 38 && code != 60 && code != 62 && code > 0 && code <= 0xFFFF)
+                    {
+                        return ((char)code).ToString();
+                    }
+                    return match.Value;
+                });
             }
 
             // Fix broken paragraph tags in annotations
             xmlText = FixBrokenParagraphs(xmlText);
 
             // Then escape unescaped ampersands (but not already escaped ones)
-            xmlText = Regex.Replace(xmlText, @"&(?!(amp|lt|gt|quot|apos);)", "&amp;");
+            xmlText = UnescapedAmpRegex.Replace(xmlText, "&amp;");
 
             return xmlText;
         }

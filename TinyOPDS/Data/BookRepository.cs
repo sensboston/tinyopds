@@ -25,7 +25,6 @@ namespace TinyOPDS.Data
 
         // Thread safety for batch operations
         private static readonly object batchLock = new object();
-        private static bool pragmasOptimized = false;
 
         public BookRepository(DatabaseManager database)
         {
@@ -219,23 +218,6 @@ namespace TinyOPDS.Data
             {
                 try
                 {
-                    // Optimize SQLite settings ONCE, outside of transaction
-                    if (!pragmasOptimized)
-                    {
-                        try
-                        {
-                            db.ExecuteNonQuery("PRAGMA synchronous = OFF");
-                            db.ExecuteNonQuery("PRAGMA journal_mode = MEMORY");
-                            db.ExecuteNonQuery("PRAGMA temp_store = MEMORY");
-                            db.ExecuteNonQuery("PRAGMA cache_size = 10000");
-                            pragmasOptimized = true;
-                        }
-                        catch (Exception ex)
-                        {
-                            Log.WriteLine(LogLevel.Warning, "Could not optimize SQLite settings: {0}", ex.Message);
-                        }
-                    }
-
                     // FIRST PASS: find the copies of each book in the database and in this batch.
                     // Of all copies only the greatest one (Book.CompareTo) stays active, so the result
                     // doesn't depend on the scan order or on the batch boundaries
@@ -314,11 +296,52 @@ namespace TinyOPDS.Data
                         booksToAdd.Count, books.Count);
 
                     // SECOND PASS: Actually add the filtered books to database
-                    // Use proper transaction management
+                    // Use proper transaction management and prepared commands
                     IDbTransaction transaction = null;
+                    IDbCommand cmdDelAuthors = null;
+                    IDbCommand cmdDelGenres = null;
+                    IDbCommand cmdDelTranslators = null;
+                    IDbCommand cmdDelSequences = null;
+                    IDbCommand cmdInsertAuthor = null;
+                    IDbCommand cmdInsertBookAuthor = null;
+                    IDbCommand cmdInsertBookGenre = null;
+                    IDbCommand cmdInsertTranslator = null;
+                    IDbCommand cmdInsertBookTranslator = null;
+                    IDbCommand cmdInsertSequence = null;
+                    IDbCommand cmdInsertBookSequence = null;
                     try
                     {
                         transaction = db.BeginTransactionWithObject();
+                        var conn = transaction.Connection;
+
+                        IDbCommand PrepareCmd(string sql, params string[] paramNames)
+                        {
+                            var cmd = SqliteConnectionFactory.CreateCommand(sql, conn);
+                            cmd.Transaction = transaction;
+                            foreach (var pName in paramNames)
+                            {
+                                cmd.Parameters.Add(DatabaseManager.CreateParameter(pName, DBNull.Value));
+                            }
+                            cmd.Prepare();
+                            return cmd;
+                        }
+
+                        object DbStr(string s) => string.IsNullOrEmpty(s) ? (object)DBNull.Value : s;
+
+                        cmdDelAuthors = PrepareCmd("DELETE FROM BookAuthors WHERE BookID = @BookID", "@BookID");
+                        cmdDelGenres = PrepareCmd("DELETE FROM BookGenres WHERE BookID = @BookID", "@BookID");
+                        cmdDelTranslators = PrepareCmd("DELETE FROM BookTranslators WHERE BookID = @BookID", "@BookID");
+                        cmdDelSequences = PrepareCmd("DELETE FROM BookSequences WHERE BookID = @BookID", "@BookID");
+
+                        cmdInsertAuthor = PrepareCmd(DatabaseSchema.InsertAuthor,
+                            "@Name", "@FirstName", "@MiddleName", "@LastName",
+                            "@SearchName", "@LastNameSoundex", "@NameTranslit");
+                        cmdInsertBookAuthor = PrepareCmd(DatabaseSchema.InsertBookAuthor, "@BookID", "@AuthorName");
+                        cmdInsertBookGenre = PrepareCmd(DatabaseSchema.InsertBookGenre, "@BookID", "@GenreTag");
+                        cmdInsertTranslator = PrepareCmd(DatabaseSchema.InsertTranslator, "@Name");
+                        cmdInsertBookTranslator = PrepareCmd(DatabaseSchema.InsertBookTranslator, "@BookID", "@TranslatorName");
+                        cmdInsertSequence = PrepareCmd(DatabaseSchema.InsertSequence, "@Name", "@SearchName");
+                        cmdInsertBookSequence = PrepareCmd(DatabaseSchema.InsertBookSequence, "@BookID", "@SearchName", "@SequenceName", "@NumberInSequence");
 
                         var saved = new HashSet<Book>();
                         foreach (var book in booksToAdd)
@@ -328,9 +351,15 @@ namespace TinyOPDS.Data
                                 SaveBookRow(book, transaction);
 
                                 // Update keeps the existing row, so clear its old relationships
-                                foreach (var table in new[] { "BookAuthors", "BookGenres", "BookTranslators", "BookSequences" })
-                                    db.ExecuteNonQueryInTransaction("DELETE FROM " + table + " WHERE BookID = @BookID", transaction,
-                                        DatabaseManager.CreateParameter("@BookID", book.ID));
+                                object bookIdVal = DbStr(book.ID);
+                                ((IDbDataParameter)cmdDelAuthors.Parameters[0]).Value = bookIdVal;
+                                cmdDelAuthors.ExecuteNonQuery();
+                                ((IDbDataParameter)cmdDelGenres.Parameters[0]).Value = bookIdVal;
+                                cmdDelGenres.ExecuteNonQuery();
+                                ((IDbDataParameter)cmdDelTranslators.Parameters[0]).Value = bookIdVal;
+                                cmdDelTranslators.ExecuteNonQuery();
+                                ((IDbDataParameter)cmdDelSequences.Parameters[0]).Value = bookIdVal;
+                                cmdDelSequences.ExecuteNonQuery();
 
                                 // Insert authors and relationships
                                 foreach (var authorName in book.Authors)
@@ -340,18 +369,18 @@ namespace TinyOPDS.Data
                                     string lastNameSoundex = !string.IsNullOrEmpty(lastName) ? StringUtils.Soundex(lastName) : "";
                                     string nameTranslit = GenerateTransliteration(authorName);
 
-                                    db.ExecuteNonQueryInTransaction(DatabaseSchema.InsertAuthor, transaction,
-                                        DatabaseManager.CreateParameter("@Name", authorName),
-                                        DatabaseManager.CreateParameter("@FirstName", firstName),
-                                        DatabaseManager.CreateParameter("@MiddleName", middleName),
-                                        DatabaseManager.CreateParameter("@LastName", lastName),
-                                        DatabaseManager.CreateParameter("@SearchName", searchName),
-                                        DatabaseManager.CreateParameter("@LastNameSoundex", lastNameSoundex),
-                                        DatabaseManager.CreateParameter("@NameTranslit", nameTranslit));
+                                    ((IDbDataParameter)cmdInsertAuthor.Parameters[0]).Value = DbStr(authorName);
+                                    ((IDbDataParameter)cmdInsertAuthor.Parameters[1]).Value = DbStr(firstName);
+                                    ((IDbDataParameter)cmdInsertAuthor.Parameters[2]).Value = DbStr(middleName);
+                                    ((IDbDataParameter)cmdInsertAuthor.Parameters[3]).Value = DbStr(lastName);
+                                    ((IDbDataParameter)cmdInsertAuthor.Parameters[4]).Value = DbStr(searchName);
+                                    ((IDbDataParameter)cmdInsertAuthor.Parameters[5]).Value = DbStr(lastNameSoundex);
+                                    ((IDbDataParameter)cmdInsertAuthor.Parameters[6]).Value = DbStr(nameTranslit);
+                                    cmdInsertAuthor.ExecuteNonQuery();
 
-                                    db.ExecuteNonQueryInTransaction(DatabaseSchema.InsertBookAuthor, transaction,
-                                        DatabaseManager.CreateParameter("@BookID", book.ID),
-                                        DatabaseManager.CreateParameter("@AuthorName", authorName));
+                                    ((IDbDataParameter)cmdInsertBookAuthor.Parameters[0]).Value = bookIdVal;
+                                    ((IDbDataParameter)cmdInsertBookAuthor.Parameters[1]).Value = DbStr(authorName);
+                                    cmdInsertBookAuthor.ExecuteNonQuery();
                                 }
 
                                 // Insert genres with validation
@@ -359,9 +388,9 @@ namespace TinyOPDS.Data
                                 {
                                     if (IsValidGenreTag(genreTag))
                                     {
-                                        db.ExecuteNonQueryInTransaction(DatabaseSchema.InsertBookGenre, transaction,
-                                            DatabaseManager.CreateParameter("@BookID", book.ID),
-                                            DatabaseManager.CreateParameter("@GenreTag", genreTag));
+                                        ((IDbDataParameter)cmdInsertBookGenre.Parameters[0]).Value = bookIdVal;
+                                        ((IDbDataParameter)cmdInsertBookGenre.Parameters[1]).Value = DbStr(genreTag);
+                                        cmdInsertBookGenre.ExecuteNonQuery();
                                     }
                                     else
                                     {
@@ -376,12 +405,12 @@ namespace TinyOPDS.Data
                                 // Insert translators and relationships
                                 foreach (var translatorName in book.Translators)
                                 {
-                                    db.ExecuteNonQueryInTransaction(DatabaseSchema.InsertTranslator, transaction,
-                                        DatabaseManager.CreateParameter("@Name", translatorName));
+                                    ((IDbDataParameter)cmdInsertTranslator.Parameters[0]).Value = DbStr(translatorName);
+                                    cmdInsertTranslator.ExecuteNonQuery();
 
-                                    db.ExecuteNonQueryInTransaction(DatabaseSchema.InsertBookTranslator, transaction,
-                                        DatabaseManager.CreateParameter("@BookID", book.ID),
-                                        DatabaseManager.CreateParameter("@TranslatorName", translatorName));
+                                    ((IDbDataParameter)cmdInsertBookTranslator.Parameters[0]).Value = bookIdVal;
+                                    ((IDbDataParameter)cmdInsertBookTranslator.Parameters[1]).Value = DbStr(translatorName);
+                                    cmdInsertBookTranslator.ExecuteNonQuery();
                                 }
 
                                 // Insert sequences
@@ -392,15 +421,15 @@ namespace TinyOPDS.Data
                                         if (!string.IsNullOrEmpty(sequenceInfo.Name))
                                         {
                                             string sequenceKey = sequenceInfo.Name.SequenceKey();
-                                            db.ExecuteNonQueryInTransaction(DatabaseSchema.InsertSequence, transaction,
-                                                DatabaseManager.CreateParameter("@Name", sequenceInfo.Name),
-                                                DatabaseManager.CreateParameter("@SearchName", sequenceKey));
+                                            ((IDbDataParameter)cmdInsertSequence.Parameters[0]).Value = DbStr(sequenceInfo.Name);
+                                            ((IDbDataParameter)cmdInsertSequence.Parameters[1]).Value = DbStr(sequenceKey);
+                                            cmdInsertSequence.ExecuteNonQuery();
 
-                                            db.ExecuteNonQueryInTransaction(DatabaseSchema.InsertBookSequence, transaction,
-                                                DatabaseManager.CreateParameter("@BookID", book.ID),
-                                                DatabaseManager.CreateParameter("@SearchName", sequenceKey),
-                                                DatabaseManager.CreateParameter("@SequenceName", sequenceInfo.Name),
-                                                DatabaseManager.CreateParameter("@NumberInSequence", (long)sequenceInfo.NumberInSequence));
+                                            ((IDbDataParameter)cmdInsertBookSequence.Parameters[0]).Value = bookIdVal;
+                                            ((IDbDataParameter)cmdInsertBookSequence.Parameters[1]).Value = DbStr(sequenceKey);
+                                            ((IDbDataParameter)cmdInsertBookSequence.Parameters[2]).Value = DbStr(sequenceInfo.Name);
+                                            ((IDbDataParameter)cmdInsertBookSequence.Parameters[3]).Value = (long)sequenceInfo.NumberInSequence;
+                                            cmdInsertBookSequence.ExecuteNonQuery();
                                         }
                                     }
                                 }
@@ -470,6 +499,17 @@ namespace TinyOPDS.Data
                     }
                     finally
                     {
+                        cmdDelAuthors?.Dispose();
+                        cmdDelGenres?.Dispose();
+                        cmdDelTranslators?.Dispose();
+                        cmdDelSequences?.Dispose();
+                        cmdInsertAuthor?.Dispose();
+                        cmdInsertBookAuthor?.Dispose();
+                        cmdInsertBookGenre?.Dispose();
+                        cmdInsertTranslator?.Dispose();
+                        cmdInsertBookTranslator?.Dispose();
+                        cmdInsertSequence?.Dispose();
+                        cmdInsertBookSequence?.Dispose();
                         transaction?.Dispose();
                     }
                 }
@@ -632,11 +672,7 @@ namespace TinyOPDS.Data
         {
             string query = ApplyLanguageFilter(DatabaseSchema.SelectAllBooks);
             var books = db.ExecuteQuery<Book>(query, MapBook, AddLanguageParameter());
-
-            foreach (var book in books)
-            {
-                LoadBookRelations(book);
-            }
+            LoadBookRelationsBatch(books);
             return books;
         }
 
@@ -645,11 +681,7 @@ namespace TinyOPDS.Data
             string query = ApplyLanguageFilter(DatabaseSchema.SelectBooksByAuthor);
             var books = db.ExecuteQuery<Book>(query, MapBook,
                 AddLanguageParameter(DatabaseManager.CreateParameter("@AuthorName", authorName)));
-
-            foreach (var book in books)
-            {
-                LoadBookRelations(book);
-            }
+            LoadBookRelationsBatch(books);
             return books;
         }
 
@@ -696,27 +728,23 @@ namespace TinyOPDS.Data
                 },
                 AddLanguageParameter(DatabaseManager.CreateParameter("@SequenceName", sequence)));
 
+            var savedNumbers = new Dictionary<string, uint>(books.Count);
             foreach (var book in books)
             {
-                // Store the correct sequence number before loading all relations
-                uint correctNumber = 0;
                 var requestedSequence = book.Sequences?.FirstOrDefault(s => s.Name == sequence);
-                if (requestedSequence != null)
+                if (requestedSequence != null && requestedSequence.NumberInSequence > 0)
                 {
-                    correctNumber = requestedSequence.NumberInSequence;
+                    savedNumbers[book.ID] = requestedSequence.NumberInSequence;
                 }
+            }
 
-                // Load all book relations (this will overwrite Sequences)
-                LoadBookRelations(book);
+            LoadBookRelationsBatch(books);
 
-                // Restore the correct sequence number for the requested sequence
-                // by ensuring it's the first in the list (for compatibility properties)
-                if (book.Sequences != null && correctNumber > 0)
+            foreach (var book in books)
+            {
+                if (savedNumbers.TryGetValue(book.ID, out uint correctNumber) && book.Sequences != null)
                 {
-                    // Remove the requested sequence if it exists
                     book.Sequences.RemoveAll(s => s.Name == sequence);
-
-                    // Insert it at the beginning with the correct number
                     book.Sequences.Insert(0, new BookSequenceInfo(sequence, correctNumber));
                 }
             }
@@ -734,10 +762,7 @@ namespace TinyOPDS.Data
 
             if (loadRelations)
             {
-                foreach (var book in books)
-                {
-                    LoadBookRelations(book);
-                }
+                LoadBookRelationsBatch(books);
             }
             return books;
         }
@@ -747,10 +772,8 @@ namespace TinyOPDS.Data
         /// </summary>
         public void LoadBooksRelations(IEnumerable<Book> books)
         {
-            foreach (var book in books)
-            {
-                LoadBookRelations(book);
-            }
+            if (books == null) return;
+            LoadBookRelationsBatch(books as List<Book> ?? books.ToList());
         }
 
         public List<Book> GetBooksByTitle(string title)
@@ -767,10 +790,7 @@ namespace TinyOPDS.Data
             var books = db.ExecuteQuery<Book>(query, MapBook,
                 AddLanguageParameter(DatabaseManager.CreateParameter("@Title", FoldYo(title))));
 
-            foreach (var book in books)
-            {
-                LoadBookRelations(book);
-            }
+            LoadBookRelationsBatch(books);
             return books;
         }
 
@@ -876,11 +896,8 @@ namespace TinyOPDS.Data
                         AddLanguageParameter(DatabaseManager.CreateParameter("@Title", FoldYo(searchPattern))));
                 }
 
-                // Load book relations
-                foreach (var book in books)
-                {
-                    LoadBookRelations(book);
-                }
+                // Load book relations in batch (avoids N+1 queries)
+                LoadBookRelationsBatch(books);
 
                 Log.WriteLine(LogLevel.Info, "GetBooksForOpenSearch: found {0} books", books.Count);
                 return books.Distinct().ToList();
@@ -905,10 +922,7 @@ namespace TinyOPDS.Data
             var books = db.ExecuteQuery<Book>(query, MapBook,
                 AddLanguageParameter(DatabaseManager.CreateParameter("@FromDate", fromDate.ToBinary())));
 
-            foreach (var book in books)
-            {
-                LoadBookRelations(book);
-            }
+            LoadBookRelationsBatch(books);
             return books;
         }
 
@@ -925,10 +939,7 @@ namespace TinyOPDS.Data
             var books = db.ExecuteQuery<Book>(query, MapBook,
                 DatabaseManager.CreateParameter("@FileNamePrefix", fileNamePrefix));
 
-            foreach (var book in books)
-            {
-                LoadBookRelations(book);
-            }
+            LoadBookRelationsBatch(books);
             return books;
         }
 
@@ -1606,10 +1617,7 @@ namespace TinyOPDS.Data
                         DatabaseManager.CreateParameter("@Offset", offset),
                         DatabaseManager.CreateParameter("@Limit", limit)));
 
-                foreach (var book in books)
-                {
-                    LoadBookRelations(book);
-                }
+                LoadBookRelationsBatch(books);
 
                 return books;
             }
@@ -1632,10 +1640,7 @@ namespace TinyOPDS.Data
                     DatabaseManager.CreateParameter("@Offset", offset),
                     DatabaseManager.CreateParameter("@Limit", limit));
 
-                foreach (var book in books)
-                {
-                    LoadBookRelations(book);
-                }
+                LoadBookRelationsBatch(books);
 
                 return books;
             }
@@ -2013,6 +2018,94 @@ namespace TinyOPDS.Data
             if (addedDate.HasValue) book.AddedDate = addedDate.Value;
 
             return book;
+        }
+
+        /// <summary>
+        /// Batch-loads authors, genres, translators and sequences for a list of books (4 queries per chunk instead of 4*N).
+        /// </summary>
+        private void LoadBookRelationsBatch(List<Book> books)
+        {
+            if (books == null || books.Count == 0)
+                return;
+
+            if (books.Count == 1)
+            {
+                LoadBookRelations(books[0]);
+                return;
+            }
+
+            var byId = new Dictionary<string, Book>(books.Count);
+            foreach (var book in books)
+            {
+                if (book == null || string.IsNullOrEmpty(book.ID)) continue;
+                book.Authors = new List<string>();
+                book.Genres = new List<string>();
+                book.Translators = new List<string>();
+                book.Sequences = new List<BookSequenceInfo>();
+                byId[book.ID] = book;
+            }
+
+            if (byId.Count == 0) return;
+
+            var allIds = byId.Keys.ToList();
+            const int chunkSize = 500;
+
+            for (int offset = 0; offset < allIds.Count; offset += chunkSize)
+            {
+                int count = Math.Min(chunkSize, allIds.Count - offset);
+                var paramNames = new string[count];
+                for (int i = 0; i < count; i++)
+                    paramNames[i] = "@p" + i;
+                string inClause = string.Join(",", paramNames);
+
+                IDbDataParameter[] BuildChunkParams()
+                {
+                    var p = new IDbDataParameter[count];
+                    for (int i = 0; i < count; i++)
+                        p[i] = DatabaseManager.CreateParameter(paramNames[i], allIds[offset + i]);
+                    return p;
+                }
+
+                db.ExecuteQuery<int>(
+                    $"SELECT ba.BookID, a.Name FROM Authors a INNER JOIN BookAuthors ba ON a.ID = ba.AuthorID WHERE ba.BookID IN ({inClause}) ORDER BY a.Name",
+                    reader =>
+                    {
+                        if (byId.TryGetValue(reader.GetString(0), out var b))
+                            b.Authors.Add(reader.GetString(1));
+                        return 0;
+                    },
+                    BuildChunkParams());
+
+                db.ExecuteQuery<int>(
+                    $"SELECT BookID, GenreTag FROM BookGenres WHERE BookID IN ({inClause})",
+                    reader =>
+                    {
+                        if (byId.TryGetValue(reader.GetString(0), out var b))
+                            b.Genres.Add(reader.GetString(1));
+                        return 0;
+                    },
+                    BuildChunkParams());
+
+                db.ExecuteQuery<int>(
+                    $"SELECT bt.BookID, t.Name FROM Translators t INNER JOIN BookTranslators bt ON t.ID = bt.TranslatorID WHERE bt.BookID IN ({inClause}) ORDER BY t.Name",
+                    reader =>
+                    {
+                        if (byId.TryGetValue(reader.GetString(0), out var b))
+                            b.Translators.Add(reader.GetString(1));
+                        return 0;
+                    },
+                    BuildChunkParams());
+
+                db.ExecuteQuery<int>(
+                    $"SELECT bs.BookID, s.Name, bs.NumberInSequence FROM Sequences s INNER JOIN BookSequences bs ON s.ID = bs.SequenceID WHERE bs.BookID IN ({inClause}) ORDER BY s.Name",
+                    reader =>
+                    {
+                        if (byId.TryGetValue(reader.GetString(0), out var b))
+                            b.Sequences.Add(new BookSequenceInfo(reader.GetString(1), DatabaseManager.GetUInt32(reader, "NumberInSequence")));
+                        return 0;
+                    },
+                    BuildChunkParams());
+            }
         }
 
         // LoadBookRelations now loads sequences from BookSequences table

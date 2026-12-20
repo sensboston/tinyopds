@@ -141,71 +141,85 @@ namespace TinyOPDS
             {
                 string caller = "---";
 
-                if (level != LogLevel.Authentication)
+                if (level == LogLevel.Authentication)
+                {
+                    caller = "HTTPServer";
+                }
+                else if (level == LogLevel.Error)
                 {
                     try
                     {
-                        caller = new StackTrace().GetFrame(2).GetMethod().ReflectedType.Name;
-                        if (caller.StartsWith("<>")) caller = new StackTrace().GetFrame(1).GetMethod().ReflectedType.Name;
+                        var st = new StackTrace();
+                        caller = st.GetFrame(2)?.GetMethod()?.ReflectedType?.Name ?? "---";
+                        if (caller.StartsWith("<>"))
+                            caller = st.GetFrame(1)?.GetMethod()?.ReflectedType?.Name ?? "---";
                     }
                     catch { }
                 }
-                else caller = "HTTPServer";
                 string prefix = string.Format("{0}\t{1}\t{2}", (level == LogLevel.Info) ? 'I' : ((level == LogLevel.Warning) ? 'W' : ((level == LogLevel.Authentication) ? 'A' : 'E')), caller, (caller.Length > 7 ? "" : "\t"));
 
-                string message = string.Format(prefix + format, args);
+                string message = (args != null && args.Length > 0) ? string.Format(prefix + format, args) : (prefix + format);
                 Debug.WriteLine(message);
                 if (SaveToFile) WriteToFile(message);
             }
         }
 
         private static readonly object fileSyncObject = new object();
+        private static string cachedLogPath;
+        private static StreamWriter logWriter;
+        private static long currentLogSize = 0;
 
         // When the log grows over this size it is renamed to TinyOPDS.log.old and a new one is started
         private const long MaxLogSize = 10 * 1024 * 1024;
 
         /// <summary>
-        /// Writes a line to the current log file.
+        /// Writes a line to the current log file using a persistent buffered writer.
         /// </summary>
-        /// <param name="message"></param>
         private static void WriteToFile(string message)
         {
             lock (fileSyncObject)
             {
-                FileStream fileStream = null;
                 try
                 {
-                    // Always get fresh path to ensure correct location
-                    string fullLogPath = GetLogPath();
-
-                    // Ensure directory exists (in case Utils.ServiceFilesLocation changed)
-                    string directory = Path.GetDirectoryName(fullLogPath);
-                    if (!string.IsNullOrEmpty(directory) && !Directory.Exists(directory))
+                    if (string.IsNullOrEmpty(cachedLogPath))
                     {
-                        Directory.CreateDirectory(directory);
+                        cachedLogPath = GetLogPath();
+                        currentLogSize = File.Exists(cachedLogPath) ? new FileInfo(cachedLogPath).Length : 0;
                     }
 
-                    if (File.Exists(fullLogPath) && new FileInfo(fullLogPath).Length > MaxLogSize)
+                    if (currentLogSize > MaxLogSize)
                     {
-                        string oldLogPath = fullLogPath + ".old";
+                        try { logWriter?.Dispose(); } catch { }
+                        logWriter = null;
+
+                        string oldLogPath = cachedLogPath + ".old";
                         if (File.Exists(oldLogPath)) File.Delete(oldLogPath);
-                        File.Move(fullLogPath, oldLogPath);
+                        if (File.Exists(cachedLogPath)) File.Move(cachedLogPath, oldLogPath);
+                        currentLogSize = 0;
                     }
 
-                    fileStream = new FileStream(fullLogPath, (File.Exists(fullLogPath) ? FileMode.Append : FileMode.Create), FileAccess.Write, FileShare.ReadWrite);
-                    using (StreamWriter writer = new StreamWriter(fileStream))
+                    if (logWriter == null)
                     {
-                        fileStream = null;
-                        writer.WriteLine(string.Format("{0:MM/dd/yyyy HH:mm:ss.f}\t{1}", DateTime.Now, message));
+                        string directory = Path.GetDirectoryName(cachedLogPath);
+                        if (!string.IsNullOrEmpty(directory) && !Directory.Exists(directory))
+                        {
+                            Directory.CreateDirectory(directory);
+                        }
+
+                        var fileStream = new FileStream(cachedLogPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite);
+                        logWriter = new StreamWriter(fileStream) { AutoFlush = true };
                     }
+
+                    string line = string.Format("{0:MM/dd/yyyy HH:mm:ss.f}\t{1}", DateTime.Now, message);
+                    logWriter.WriteLine(line);
+                    currentLogSize += line.Length + 2;
                 }
                 catch (Exception ex)
                 {
                     Debug.WriteLine($"Failed to write to log file: {ex.Message}");
-                }
-                finally
-                {
-                    fileStream?.Dispose();
+                    try { logWriter?.Dispose(); } catch { }
+                    logWriter = null;
+                    cachedLogPath = null;
                 }
             }
         }

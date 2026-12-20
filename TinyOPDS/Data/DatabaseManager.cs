@@ -32,6 +32,7 @@ namespace TinyOPDS.Data
         // Performance optimization fields
         private Timer _keepAliveTimer;
         private DateTime _lastAccessTime = DateTime.Now;
+        private DateTime _lastOptimizeTime = DateTime.MinValue;
         private readonly TimeSpan _idleThreshold = TimeSpan.FromMinutes(5);
 
         public DatabaseManager(string databasePath)
@@ -146,16 +147,16 @@ namespace TinyOPDS.Data
                 // Enable foreign keys on all platforms
                 ExecuteNonQuery("PRAGMA foreign_keys = ON");
 
-                // Aggressive optimizations for all platforms
-                ExecuteNonQuery("PRAGMA journal_mode = MEMORY");
-                ExecuteNonQuery("PRAGMA synchronous = OFF");
+                // Safe high-performance WAL settings
+                ExecuteNonQuery("PRAGMA journal_mode = WAL");
+                ExecuteNonQuery("PRAGMA synchronous = NORMAL");
+                ExecuteNonQuery("PRAGMA wal_autocheckpoint = 1000");
                 ExecuteNonQuery("PRAGMA cache_size = -64000");
                 ExecuteNonQuery("PRAGMA temp_store = MEMORY");
                 ExecuteNonQuery("PRAGMA mmap_size = 268435456");
-                ExecuteNonQuery("PRAGMA page_size = 4096");
                 ExecuteNonQuery("PRAGMA busy_timeout = 10000");
 
-                Log.WriteLine("Applied SQLite performance optimizations");
+                Log.WriteLine("Applied SQLite performance optimizations (WAL mode)");
             }
             catch (Exception ex)
             {
@@ -164,16 +165,16 @@ namespace TinyOPDS.Data
         }
 
         /// <summary>
-        /// Start keep-alive timer to prevent connection from going cold
+        /// Start keep-alive timer to maintain warm connection
         /// </summary>
         private void StartKeepAliveTimer()
         {
             _keepAliveTimer = new Timer(KeepConnectionAlive, null,
-                TimeSpan.FromSeconds(15), TimeSpan.FromSeconds(15));
+                TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(60));
         }
 
         /// <summary>
-        /// Keep-alive callback to maintain warm connection and data cache
+        /// Keep-alive callback to maintain connection health without heavy full-table scans
         /// </summary>
         private void KeepConnectionAlive(object state)
         {
@@ -181,35 +182,18 @@ namespace TinyOPDS.Data
             {
                 lock (connectionLock)
                 {
-                    // Warm up data cache with real queries instead of just SELECT 1
-                    // This keeps frequently accessed data pages in SQLite cache
-                    ExecuteScalar("SELECT COUNT(*) FROM Books LIMIT 1");
-                    ExecuteScalar("SELECT COUNT(*) FROM Authors LIMIT 1");
+                    ExecuteScalar("SELECT 1");
 
-                    // Warm up additional tables used by root catalog
-                    try
+                    // Run PRAGMA optimize periodically (once per hour) instead of every tick
+                    if ((DateTime.UtcNow - _lastOptimizeTime).TotalHours >= 1)
                     {
-                        ExecuteScalar("SELECT COUNT(*) FROM Sequences LIMIT 1");
-                        ExecuteScalar("SELECT COUNT(DISTINCT BookID) FROM Downloads LIMIT 1");
-                        ExecuteScalar("SELECT COUNT(*) FROM LibraryStats LIMIT 1");
+                        try
+                        {
+                            ExecuteNonQuery("PRAGMA optimize");
+                            _lastOptimizeTime = DateTime.UtcNow;
+                        }
+                        catch { /* May not be supported on all SQLite versions */ }
                     }
-                    catch { /* Tables may not exist */ }
-
-                    // Warm up FTS indexes (important for search performance)
-                    try
-                    {
-                        ExecuteScalar("SELECT 1 FROM BooksFTS LIMIT 1");
-                        ExecuteScalar("SELECT 1 FROM AuthorsFTS LIMIT 1");
-                    }
-                    catch { /* FTS tables may not exist yet */ }
-
-                    // Optimize query planner statistics periodically
-                    // SQLite recommends running this for long-running applications
-                    try
-                    {
-                        ExecuteNonQuery("PRAGMA optimize");
-                    }
-                    catch { /* May not be supported on all SQLite versions */ }
                 }
 
                 // Keep Library cache warm to prevent slow first request after idle

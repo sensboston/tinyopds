@@ -256,10 +256,9 @@ namespace TinyOPDS.Data
             ANALYZE;
             
             -- Set optimal pragmas for read-heavy workload
-            PRAGMA cache_size = 10000;
+            PRAGMA cache_size = -64000;
             PRAGMA temp_store = MEMORY;
             PRAGMA mmap_size = 268435456;  -- 256MB memory map
-            PRAGMA page_size = 4096;
             PRAGMA synchronous = NORMAL;
             PRAGMA journal_mode = WAL;
             PRAGMA wal_autocheckpoint = 1000;

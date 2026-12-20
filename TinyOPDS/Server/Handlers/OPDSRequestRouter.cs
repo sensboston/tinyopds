@@ -26,6 +26,8 @@ namespace TinyOPDS.Server
     public class OPDSRequestRouter
     {
         private Dictionary<string, bool> opdsStructure;
+        private string lastStructureString;
+        private readonly object structureLock = new object();
         private readonly XslTransformHandler xslHandler;
 
         public OPDSRequestRouter(XslTransformHandler xslHandler)
@@ -390,24 +392,31 @@ namespace TinyOPDS.Server
         /// </summary>
         private void LoadOPDSStructure()
         {
-            try
+            string structureString = Properties.Settings.Default.OPDSStructure;
+            lock (structureLock)
             {
-                string structureString = Properties.Settings.Default.OPDSStructure;
-                opdsStructure = new Dictionary<string, bool>();
+                if (opdsStructure != null && string.Equals(lastStructureString, structureString, StringComparison.Ordinal))
+                    return;
 
-                if (string.IsNullOrEmpty(structureString))
+                try
                 {
+                    opdsStructure = new Dictionary<string, bool>();
+                    lastStructureString = structureString;
+
+                    if (string.IsNullOrEmpty(structureString))
+                    {
+                        InitializeDefaultOPDSStructure();
+                    }
+                    else
+                    {
+                        ParseOPDSStructure(structureString);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Log.WriteLine(LogLevel.Warning, "Error loading OPDS structure: {0}", ex.Message);
                     InitializeDefaultOPDSStructure();
                 }
-                else
-                {
-                    ParseOPDSStructure(structureString);
-                }
-            }
-            catch (Exception ex)
-            {
-                Log.WriteLine(LogLevel.Warning, "Error loading OPDS structure: {0}", ex.Message);
-                InitializeDefaultOPDSStructure();
             }
         }
 

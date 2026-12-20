@@ -265,13 +265,11 @@ namespace TinyOPDS.Server
 
         private string StreamReadLine(Stream inputStream)
         {
-            if (!inputStream.CanRead) return string.Empty;
+            if (inputStream == null || !inputStream.CanRead) return string.Empty;
 
             var buffer = new System.Text.StringBuilder(256);
-            int attempts = 0;
-            const int maxAttempts = 100;
 
-            while (attempts < maxAttempts)
+            while (true)
             {
                 int next_char;
                 try
@@ -283,15 +281,7 @@ namespace TinyOPDS.Server
                     break;
                 }
 
-                if (next_char == -1)
-                {
-                    Thread.Sleep(10);
-                    attempts++;
-                    continue;
-                }
-
-                attempts = 0;
-
+                if (next_char == -1) break; // EOF
                 if (next_char == '\n') break;
                 if (next_char == '\r') continue;
 
@@ -330,29 +320,29 @@ namespace TinyOPDS.Server
             return null;
         }
 
+        private static readonly string[] CloudflareRanges = new string[]
+        {
+            "103.21.", "103.22.", "103.31.",
+            "104.16.", "104.17.", "104.18.", "104.19.",
+            "104.20.", "104.21.", "104.22.", "104.23.",
+            "104.24.", "104.25.", "104.26.", "104.27.",
+            "108.162.",
+            "131.0.72.",
+            "141.101.",
+            "162.158.", "162.159.",
+            "172.64.", "172.65.", "172.66.", "172.67.",
+            "172.68.", "172.69.", "172.70.", "172.71.",
+            "173.245.",
+            "188.114.",
+            "190.93.",
+            "197.234.",
+            "198.41."
+        };
+
         // Check if IP belongs to Cloudflare
         private bool IsCloudflareIP(string ip)
         {
-            string[] cloudflareRanges = new string[]
-            {
-                "103.21.", "103.22.", "103.31.",
-                "104.16.", "104.17.", "104.18.", "104.19.",
-                "104.20.", "104.21.", "104.22.", "104.23.",
-                "104.24.", "104.25.", "104.26.", "104.27.",
-                "108.162.",
-                "131.0.72.",
-                "141.101.",
-                "162.158.", "162.159.",
-                "172.64.", "172.65.", "172.66.", "172.67.",
-                "172.68.", "172.69.", "172.70.", "172.71.",
-                "173.245.",
-                "188.114.",
-                "190.93.",
-                "197.234.",
-                "198.41."
-            };
-
-            foreach (string range in cloudflareRanges)
+            foreach (string range in CloudflareRanges)
             {
                 if (ip.StartsWith(range))
                     return true;
@@ -1250,8 +1240,8 @@ namespace TinyOPDS.Server
         public void Listen()
         {
             DateTime requestTime = DateTime.Now;
-            int loopCount = 0;
             ServerException = null;
+            Timer idleTimer = null;
             try
             {
                 listener = new TcpListener(interfaceIP, port);
@@ -1259,44 +1249,51 @@ namespace TinyOPDS.Server
                 isActive = true;
                 ServerReady.Set();
 
+                idleTimer = new Timer(_ =>
+                {
+                    if (isActive && DateTime.Now.Subtract(requestTime) > idleTimeout)
+                        isIdle = true;
+                }, null, TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(5));
+
                 while (isActive)
                 {
-                    if (listener.Pending())
+                    TcpClient socket;
+                    try
                     {
-                        TcpClient socket = listener.AcceptTcpClient();
-                        socket.SendTimeout = socket.ReceiveTimeout = timeout;
-                        socket.SendBufferSize = SOCKET_BUFFER_SIZE;
-                        socket.NoDelay = true;
-
-                        isIdle = false;
-                        requestTime = DateTime.Now;
-                        loopCount = 0;
-
-                        ThreadPool.QueueUserWorkItem(ProcessConnectionWithThrottling, socket);
+                        socket = listener.AcceptTcpClient();
                     }
-                    else
+                    catch (SocketException) when (!isActive)
                     {
-                        // Use shorter sleep for faster response
-                        Thread.Sleep(10); // Was 100ms, now 10ms for 10x faster response
+                        break;
+                    }
+                    catch (ObjectDisposedException) when (!isActive)
+                    {
+                        break;
                     }
 
-                    if (loopCount++ > IDLE_CHECK_INTERVAL * 10) // Adjusted for shorter sleep
-                    {
-                        loopCount = 0;
-                        if (DateTime.Now.Subtract(requestTime) > idleTimeout)
-                            isIdle = true;
-                    }
+                    socket.SendTimeout = socket.ReceiveTimeout = timeout;
+                    socket.SendBufferSize = SOCKET_BUFFER_SIZE;
+                    socket.NoDelay = true;
+
+                    isIdle = false;
+                    requestTime = DateTime.Now;
+
+                    ThreadPool.QueueUserWorkItem(ProcessConnectionWithThrottling, socket);
                 }
             }
             catch (Exception e)
             {
-                Log.WriteLine(LogLevel.Error, ".Listen() exception: {0}", e.Message);
-                ServerException = e;
+                if (isActive)
+                {
+                    Log.WriteLine(LogLevel.Error, ".Listen() exception: {0}", e.Message);
+                    ServerException = e;
+                }
                 isActive = false;
-                ServerReady.Set();
+                ServerReady?.Set();
             }
             finally
             {
+                idleTimer?.Dispose();
                 isActive = false;
             }
         }
